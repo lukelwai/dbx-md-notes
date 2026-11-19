@@ -414,11 +414,59 @@ button.danger:hover { background: var(--danger-soft); }
   position: relative;
   grid-template-columns: 1fr 1fr;
 }
-.panes[data-view="edit"] { grid-template-columns: 1fr; }
-.panes[data-view="edit"] .preview { display: none; }
-.panes[data-view="preview"] { grid-template-columns: 1fr; }
-.panes[data-view="preview"] .editor { display: none; }
-.panes[data-view="split"] .editor { border-right: 1px solid var(--border); }
+/* 0.8.23：所见即所得(live)/源码(source) 单栏；双栏(split) 恢复左源码 + 右实时预览 */
+.panes[data-view="live"],
+.panes[data-view="source"] { grid-template-columns: 1fr; }
+.panes[data-view="live"] .preview,
+.panes[data-view="source"] .preview { display: none; }
+.panes[data-view="split"] { grid-template-columns: 1fr 1fr; }
+.panes[data-view="split"] .cm-host { border-right: 1px solid var(--border); }
+
+/* CodeMirror 6 宿主：盖在隐藏的 #editor 位置上，占满整个编辑区 */
+.cm-host { min-width: 0; min-height: 0; overflow: hidden; background: var(--bg); }
+.cm-host .cm-editor { height: 100%; }
+.cm-shadow { display: none !important; }
+
+/* ---- CM6 Live Preview：让源码看起来像排版后的预览 ---- */
+.cm-host.cm-live .cm-gutters { display: none; }              /* 所见即所得隐藏行号 */
+.cm-host.cm-live .cm-content { padding: 16px 22px 40px; font-family: inherit; font-size: 15px; line-height: 1.75; }
+.cm-host.cm-live .cm-activeLine { background: transparent; }  /* 不画整行高亮，避免像编辑器 */
+.cm-host.cm-live .cm-cursor { border-left-color: var(--fg, #333); }
+
+/* 隐藏的 Markdown 标记（#、**、](url) 等）：不占视觉但保留可点击命中区。
+ * 用 !important 压过 CM6 语法高亮 span 的 color/font-size 继承。 */
+.cm-lp-hidden { display: inline !important; font-size: 12px !important; line-height: 1 !important; color: transparent !important; }
+/* 光标所在行的标记：小号淡显，方便编辑（不要继承标题的大字号） */
+.cm-live .cm-activeLine .cm-lp-hidden { color: var(--fg-subtle, #aaa) !important; font-size: 12px !important; }
+.cm-lp-editmark { color: var(--fg-subtle, #aaa) !important; font-size: 12px !important; opacity: .7; }
+/* 列表标记：隐藏 "- " 后由圆点替代，圆点用正常字号不随标题放大 */
+.cm-lp-bullet { font-size: 13px !important; }
+
+/* 标题 */
+.cm-lp-h { font-weight: 700; color: var(--fg, inherit); }
+.cm-lp-h1 { font-size: 1.6em; }
+.cm-lp-h2 { font-size: 1.35em; }
+.cm-lp-h3 { font-size: 1.18em; }
+.cm-lp-h4, .cm-lp-h5, .cm-lp-h6 { font-size: 1.1em; }
+/* 列表：用 ::before 画圆点 */
+.cm-lp-li { padding-left: 1.4em; }
+.cm-lp-li .cm-lp-bullet { display: inline-block; width: 1.4em; margin-left: -1.4em; color: var(--accent, #4c8bf5); font-weight: bold; }
+.cm-lp-oli { list-style: none; }
+/* 引用 */
+.cm-lp-quote { color: var(--fg-muted, #888); border-left: 3px solid var(--border, #ddd); padding-left: 12px; }
+/* 行内样式 */
+.cm-lp-strong { font-weight: 700; }
+.cm-lp-em { font-style: italic; }
+.cm-lp-del { text-decoration: line-through; color: var(--fg-subtle, #999); }
+.cm-lp-code { font-family: var(--mono, monospace); background: var(--bg-sub, rgba(127,127,127,.12)); padding: 1px 4px; border-radius: 3px; font-size: .92em; }
+.cm-lp-link { color: var(--accent, #4c8bf5); text-decoration: underline; }
+.cm-lp-img { color: var(--accent, #4c8bf5); }
+/* 所见即所得里真正渲染出来的图片 */
+.cm-lp-img-render { max-width: 100%; max-height: 420px; border-radius: 4px; vertical-align: middle; display: block; margin: 8px 0; }
+.cm-lp-img-render:not([src]) { min-width: 120px; min-height: 40px; background: var(--bg-sub, rgba(127,127,127,.1)); }
+.cm-lp-hr { border-top: 1px solid var(--border, #ddd); }
+/* 源码模式：等宽 + 行号，正常显示语法高亮 */
+.cm-host:not(.cm-live) .cm-content { font-family: var(--mono, monospace); font-size: 13px; }
 
 .editor {
   min-width: 0;
@@ -1186,6 +1234,6 @@ button.danger:hover { background: var(--danger-soft); }
 @media (max-width: 900px) {
   #app { grid-template-columns: 220px 1fr; }
   .panes { grid-template-columns: 1fr; }
-  .panes[data-view="split"] .preview { display: none; }
-  .panes[data-view="split"] .editor { border-right: 0; }
+  .panes[data-view="split"] .preview { display: none; }   /* 窄屏双栏退化为单栏源码 */
+  .panes[data-view="split"] .cm-host { border-right: 0; }
 }

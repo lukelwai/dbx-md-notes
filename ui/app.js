@@ -54,7 +54,7 @@
     nodes: [],        // [{id,type:'folder'|'note',name,parentId,content,createdAt,updatedAt}]
     activeId: null,
     expanded: {},
-    view: "split",
+    view: "live",
     query: "",
     loaded: false,
     // 本会话内【用户显式删掉】的节点 id（删文件夹时含其全部子节点）。
@@ -651,6 +651,150 @@
     $("sel-actions").hidden = !sel;
   }
 
+  /* ---------------- CodeMirror 6 编辑桥 ----------------
+   * 用 CM6 承载 Markdown 源码（原生处理回车换行/撤销/光标/IME，从根上取代 contenteditable 补丁）。
+   * 为保证兼容，隐藏的 #editor textarea 仍是「真源」：所有业务代码照旧读它的 .value / .selectionStart，
+   * 我们把这些属性用 defineProperty 代理到 CM 控制器；CM 的每次变更再回调 .oninput 走原保存链。
+   * jsdom 等没有 CM6 的环境 mount 会失败 → 自动降级回原生 textarea（保证 e2e 可跑）。
+   */
+  var cmBridge = {
+    active: false, cm: null, ed: null, host: null,
+    onInput: null, onBlur: null, syncing: false
+  };
+
+  function initEditorBridge() {
+    var ed = $("editor");
+    var bundle = window.CodeMirrorBundle;
+    if (!ed || !bundle || !bundle.mount) { return false; }
+    // CM6 依赖真实布局测量（Range/Element.getClientRects）；jsdom 等无 layout 环境必须降级，
+    // 否则 mount 表面成功、后续每次输入都抛 getClientRects is not a function。
+    var probe = document.createElement("div");
+    if (typeof probe.getClientRects !== "function" ||
+        typeof (document.createRange ? document.createRange().getClientRects : null) !== "function") {
+      S.log("无真实布局（jsdom），编辑器降级为原生 textarea", null, "CodeMirror 需要浏览器 layout");
+      return false;
+    }
+    var host = null;
+    try {
+      host = document.createElement("div");
+      host.id = "cm-host";
+      host.className = "cm-host";
+      ed.parentNode.insertBefore(host, ed.nextSibling);
+      var ctrl = bundle.mount(host, {
+        doc: String(ed.value || ""),
+        live: true,
+        resolveImage: function (rel, img) {
+          var hit = imgCacheGet(rel);
+          if (hit) { img.src = hit; return; }
+          S.getAsset(rel).then(function (r) {
+            var url = URL.createObjectURL(new Blob([base64ToU8(r.dataBase64)], { type: r.mime || "image/png" }));
+            imgCachePut(rel, url);
+            img.src = url;
+          }).catch(function () { img.replaceWith(placeholderImgMissing(rel)); });
+        },
+        placeholder: ed.getAttribute("placeholder") || "",
+        onChange: function (doc) {
+          if (cmBridge.syncing) { return; }
+          if (cmBridge.onInput) { cmBridge.onInput(); }
+        },
+        onSelect: function () { refreshAITargetSoon(); }
+      });
+      cmBridge.cm = ctrl;
+      cmBridge.ed = ed;
+      cmBridge.host = host;
+      // 隐藏 textarea，但留在 DOM 当真源/降级 fallback
+      ed.classList.add("cm-shadow");
+      ed.setAttribute("aria-hidden", "true");
+
+      var proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
+      Object.defineProperty(ed, "value", {
+        configurable: true,
+        get: function () { return ctrl.getValue(); },
+        set: function (v) {
+          if (cmBridge.syncing || ctrl.getValue() === String(v == null ? "" : v)) { return; }
+          cmBridge.syncing = true;
+          ctrl.setValue(v);
+          cmBridge.syncing = false;
+        }
+      });
+      Object.defineProperty(ed, "selectionStart", {
+        configurable: true,
+        get: function () { return ctrl.getSelection().start; },
+        set: function (v) { var s = ctrl.getSelection(); ctrl.setSelection(v, s.end); }
+      });
+      Object.defineProperty(ed, "selectionEnd", {
+        configurable: true,
+        get: function () { return ctrl.getSelection().end; },
+        set: function (v) { var s = ctrl.getSelection(); ctrl.setSelection(s.start, v); }
+      });
+      var origFocus = ed.focus;
+      ed.focus = function () { ctrl.focus(); };
+      ed.setSelectionRange = function (s, e) { ctrl.setSelection(s, e); };
+      // readOnly/disabled/placeholder 的写入转发给 CM
+      var ro = false;
+      Object.defineProperty(ed, "readOnly", {
+        configurable: true,
+        get: function () { return ro; },
+        set: function (v) { ro = !!v; ctrl.setReadOnly(ro); }
+      });
+      Object.defineProperty(ed, "disabled", {
+        configurable: true,
+        get: function () { return ro; },
+        set: function (v) { ro = !!v; ctrl.setReadOnly(ro); }
+      });
+      var ph = "";
+      Object.defineProperty(ed, "placeholder", {
+        configurable: true,
+        get: function () { return ph; },
+        set: function (v) { ph = String(v || ""); ctrl.setPlaceholder(ph); }
+      });
+
+      // 图片粘贴/拖放：CM 的 contentDOM 才是真正的输入面，把原逻辑接过去
+      bindCMImageCapture(ctrl.view.contentDOM);
+      // AI 对象跟随：CM 的选区/输入事件
+      ["keyup", "mouseup", "focus", "click"].forEach(function (ev) {
+        ctrl.view.contentDOM.addEventListener(ev, refreshAITargetSoon);
+      });
+
+      cmBridge.active = true;
+      S.log("CodeMirror 6 编辑桥已启用", true, "bundle=" + window.CodeMirrorBundle.version);
+      return true;
+    } catch (e) {
+      // 降级：移除半成品容器，textarea 保持原样
+      if (host && host.parentNode) { host.parentNode.removeChild(host); }
+      cmBridge.active = false;
+      S.log("CodeMirror 6 挂载失败，降级回原生 textarea", false, (e && e.message) || String(e));
+      return false;
+    }
+  }
+
+  /** 把图片粘贴/拖放从 textarea 接给 CM 的 contentDOM */
+  function bindCMImageCapture(target) {
+    if (!target || !target.addEventListener) { return; }
+    target.addEventListener("paste", function (e) {
+      var items = (e.clipboardData && e.clipboardData.items) || [];
+      var file = null;
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (it.kind === "file" && /^image\//.test(it.type || "")) { file = it.getAsFile(); break; }
+      }
+      if (!file) { return; }
+      e.preventDefault();
+      insertImageFile(file);
+    });
+    var onDrop = function (e) {
+      var dt = e.dataTransfer;
+      if (!dt || !dt.files || !dt.files.length) { return; }
+      var img = null;
+      for (var i = 0; i < dt.files.length; i++) {
+        if (/^image\//.test(dt.files[i].type || "")) { img = img || dt.files[i]; }
+      }
+      if (img) { e.preventDefault(); insertImageFile(img); }
+    };
+    target.addEventListener("dragover", function (e) { if (hasDroppableImage(e.dataTransfer)) { e.preventDefault(); } });
+    target.addEventListener("drop", onDrop);
+  }
+
   // ---------------- 编辑器 / 预览 ----------------
   function renderEditor() {
     var n = activeNote();
@@ -718,14 +862,24 @@
     } catch (e) { return ""; }
   }
 
+  // 0.8.22：视图收敛为「所见即所得(live) / 源码(source)」两种；
+  // 旧配置 split/edit/preview 一律归一到 live，避免旧用户卡在双栏割裂模式。
+  function normalizeView(v) {
+    if (v === "source" || v === "edit") { return "source"; }
+    if (v === "split") { return "split"; }
+    return "live";
+  }
   function setView(v) {
+    v = normalizeView(v);
     state.view = v;
-    $("panes").setAttribute("data-view", v);
-    var btns = $("view-switch").querySelectorAll("button");
+    var panes = $("panes");
+    if (panes) { panes.setAttribute("data-view", v); }
+    var btns = $("view-switch") ? $("view-switch").querySelectorAll("button") : [];
     for (var i = 0; i < btns.length; i++) {
       if (btns[i].getAttribute("data-view") === v) { btns[i].classList.add("on"); }
       else { btns[i].classList.remove("on"); }
     }
+    if (cmBridge.active && cmBridge.cm && cmBridge.cm.setLive) { cmBridge.cm.setLive(v === "live"); }
     persist(true);
   }
 
@@ -1392,6 +1546,16 @@
   var IMG_SMALL = 1024 * 1024;  // 小于 1MB 且不超尺寸就原样送出，避免二次压缩掉透明度
   var IMG_CACHE = {};           // relPath -> blob: URL（同一篇里重复引用不重复取）
   var IMG_CACHE_N = 0;
+
+  /** 图片字节取不到时的占位（Live Preview 里替换 <img>） */
+  function placeholderImgMissing(rel) {
+    var span = document.createElement("span");
+    span.className = "md-img-missing";
+    span.textContent = "🖼 图片缺失：" + rel;
+    span.title = "文件不在 assets/ 里了。点击复制路径。";
+    span.onclick = function () { copyText(rel, "图片路径"); };
+    return span;
+  }
 
   function imgCacheGet(rel) { return IMG_CACHE[rel] || null; }
   function imgCachePut(rel, url) {
@@ -3063,7 +3227,7 @@
     };
 
     var editor = $("editor");
-    editor.oninput = function () {
+    var handleEditorInput = function () {
       var n = activeNote();
       if (!n) { return; }
       n.content = editor.value;
@@ -3073,7 +3237,14 @@
       if (previewTimer) { clearTimeout(previewTimer); }
       previewTimer = setTimeout(renderPreview, 120);
     };
-    editor.onblur = function () { persist(false); };
+    var handleEditorBlur = function () { persist(false); };
+    editor.oninput = handleEditorInput;
+    editor.onblur = handleEditorBlur;
+    // CM6 桥：把 CM 的变更接到同一条保存链；原生 textarea 的 oninput 仍保留（降级时用）
+    cmBridge.onInput = handleEditorInput;
+    cmBridge.onBlur = handleEditorBlur;
+    // 挂载必须在首次 renderEditor 之前，且 onInput hook 已就绪
+    initEditorBridge();
 
     var vs = $("view-switch");
     var btns = vs ? vs.querySelectorAll("button") : [];
@@ -3227,7 +3398,7 @@
         state.nodes = data.nodes;
         state.activeId = data.activeId || null;
         state.expanded = data.expanded || {};
-        state.view = data.view || "split";
+        state.view = normalizeView(data.view || "live");
         state.deletedIds = [];
         indexContentMissing(data.nodes);
       } else if (res.firstRun && S.status().persistent) {

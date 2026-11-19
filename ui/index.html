@@ -78,7 +78,7 @@
         </div>
       </div>
 
-      <div id="panes" class="panes" data-view="split" data-empty="1">
+      <div id="panes" class="panes" data-view="live" data-empty="1">
         <textarea id="editor" class="editor" placeholder="在此输入 Markdown…（支持标题、列表、代码块、表格、加粗、引用；```sql 代码块会高亮）" spellcheck="false"></textarea>
         <div id="preview" class="preview markdown-body"></div>
         <div id="empty" class="empty">
@@ -96,9 +96,9 @@
         <span id="note-meta" class="note-meta"></span>
         <span class="spacer"></span>
         <span class="view-switch" id="view-switch">
-          <button data-view="edit">编辑</button>
-          <button data-view="split" class="on">双栏</button>
-          <button data-view="preview">预览</button>
+          <button data-view="live" class="on" title="所见即所得：直接看到排版，标记自动隐藏">所见即所得</button>
+          <button data-view="split" title="双栏：左侧源码，右侧实时预览">双栏</button>
+          <button data-view="source" title="源码：显示完整 Markdown 标记">源码</button>
         </span>
         <span id="counter" class="counter">0 字</span>
       </div>
@@ -241,6 +241,7 @@
 
   <script src="sql-highlight.js"></script>
   <script src="markdown.js"></script>
+  <script src="codemirror.bundle.js"></script>
   <script src="storage.js"></script>
   <script src="app.js"></script>
 </body>

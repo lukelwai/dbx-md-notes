@@ -34,3 +34,5 @@ _gocache_clean/
 backend/*.bak
 # 依赖快照由 `go mod vendor` 本地生成，不入库；换环境需重建
 backend/vendor/
+# CodeMirror 6 构建源与依赖（bundle 产物 ui/codemirror.bundle.js 要入库）
+_cmbuild/

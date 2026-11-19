@@ -76,7 +76,7 @@ function bridgeStub() {
   const reply = (method) => {
     if (method === "notes/ping") return { ok: true, plugin: "com.lwai.mdnotes", version: "layout", dir: "D:/tmp/md", configured: true };
     if (method === "notes/probe") return { ok: true, dir: "D:/tmp/md" };
-    if (method === "notes/load") return { data: { version: 2, nodes: [note], activeId: "n1", expanded: {}, view: "split" }, dir: "D:/tmp/md" };
+    if (method === "notes/load") return { data: { version: 2, nodes: [note], activeId: "n1", expanded: {}, view: "live" }, dir: "D:/tmp/md" };
     if (method === "notes/save") return { ok: true, dir: "D:/tmp/md" };
     if (method === "ui/getPrefs") return { prefs: {} };
     if (method === "ui/setPrefs") return { prefs: {} };
@@ -135,6 +135,66 @@ const run = async () => {
     await page.goto("file:///" + path.join(ROOT, PAGE).replace(/\\/g, "/"), { waitUntil: "load" });
     await sleep(800);
     step(tag + " index.html 已加载");
+
+    /* ---- 0) CodeMirror 6 编辑区：真正在跑 + 回车换行不丢数据（0.8.21 起） ---- */
+    const cmState = await page.evaluate(() => ({
+      bundle: !!window.CodeMirrorBundle,
+      mounted: !!document.querySelector("#cm-host .cm-editor"),
+      shadow: !!document.getElementById("editor")?.classList.contains("cm-shadow"),
+      before: document.getElementById("editor").value,
+    }));
+    check("[" + tag + "] CodeMirror 6 已启用（编辑区是 CM6 不是 textarea）",
+      cmState.bundle && cmState.mounted && cmState.shadow, JSON.stringify({
+        bundle: cmState.bundle, mounted: cmState.mounted, shadow: cmState.shadow }));
+    // 0.8.22：默认所见即所得单栏——预览隐藏、行号隐藏、Markdown 标记有装饰
+    const lp = await page.evaluate(() => ({
+      live: !!document.querySelector("#cm-host")?.classList.contains("cm-live"),
+      view: document.getElementById("panes")?.getAttribute("data-view"),
+      previewHidden: getComputedStyle(document.getElementById("preview")).display === "none",
+      guttersHidden: !document.querySelector(".cm-gutters") ||
+        getComputedStyle(document.querySelector(".cm-gutters")).display === "none",
+      hDeco: document.querySelectorAll("[class*=cm-lp-h]").length,
+      bullets: document.querySelectorAll(".cm-lp-bullet").length,
+    }));
+    check("[" + tag + "] 默认所见即所得：单栏、无预览、无行号",
+      lp.live && lp.view === "live" && lp.previewHidden && lp.guttersHidden, JSON.stringify(lp));
+    check("[" + tag + "] Live Preview 装饰生效（标题样式/列表圆点）",
+      lp.hDeco > 0 && lp.bullets > 0, JSON.stringify({ h: lp.hDeco, bullets: lp.bullets }));
+    if (cmState.mounted) {
+      await page.evaluate(() => {
+        const cm = document.querySelector("#cm-host .cm-content");
+        cm.focus();
+        const s = window.getSelection(); const r = document.createRange();
+        r.selectNodeContents(cm); r.collapse(false);
+        s.removeAllRanges(); s.addRange(r);
+      });
+      const before = cmState.before;
+      await page.keyboard.press("Enter");
+      await page.keyboard.type("换行测试");
+      await sleep(250);
+      const after = await page.evaluate(() => document.getElementById("editor").value);
+      check("[" + tag + "] 标题后回车换行：原文未丢、新行写入真源",
+        after.startsWith(before.replace(/\n+$/, "")) &&
+        after.includes("\n\n换行测试") && after.includes("支持的语法"),
+        "尾部=" + JSON.stringify(after.slice(-30)));
+    }
+
+    // 0.8.23：新增「双栏」视图——左侧 CM 源码 + 右侧实时预览，默认仍是所见即所得
+    const hasSplitBtn = await page.evaluate(() => !!document.querySelector('#view-switch button[data-view="split"]'));
+    check("[" + tag + "] 视图切换含「双栏」按钮", hasSplitBtn, "hasSplitBtn=" + hasSplitBtn);
+    await page.evaluate(() => document.querySelector('#view-switch button[data-view="split"]')?.click());
+    await sleep(200);
+    const split = await page.evaluate(() => ({
+      view: document.getElementById("panes")?.getAttribute("data-view"),
+      previewShown: getComputedStyle(document.getElementById("preview")).display !== "none",
+      sourceMode: !document.getElementById("cm-host")?.classList.contains("cm-live"),
+      cols: getComputedStyle(document.getElementById("panes")).gridTemplateColumns,
+    }));
+    check("[" + tag + "] 双栏视图：左源码 + 右预览生效",
+      split.view === "split" && split.previewShown && split.sourceMode &&
+      split.cols.split(" ").length === 2, JSON.stringify(split));
+    await page.evaluate(() => document.querySelector('#view-switch button[data-view="live"]')?.click());
+    await sleep(150);
 
     /* ---- 1) AI 栏 · 聊天模式（默认）：底栏与主按钮必须在视口里 ---- */
     step(tag + " 1) AI 栏聊天模式");
