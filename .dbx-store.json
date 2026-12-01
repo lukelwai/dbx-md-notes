@@ -15,5 +15,5 @@
   "source": "https://github.com/lukelwai/dbx-md-notes",
   "homepage": "https://github.com/lukelwai/dbx-md-notes",
   "license": "Apache-2.0",
-  "releaseNotes": "重构笔记索引为SQLite存储，更新前可以先通过插件进行笔记备份。"
+  "releaseNotes": "本次更新改动较大，建议先对笔记进行备份。\n 1.重构笔记索引为SQLite存储，更新前可以先通过插件进行笔记备份。2.重构编辑引擎新增所见即所得编辑模式。"
 }
