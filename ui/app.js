@@ -693,6 +693,10 @@
           }).catch(function () { img.replaceWith(placeholderImgMissing(rel)); });
         },
         placeholder: ed.getAttribute("placeholder") || "",
+        // 块级 Live Preview：非光标块的代码块/表格渲染成真实排版，由渲染器输出 HTML
+        renderBlock: function (src) {
+          return (window.MDNotes && window.MDNotes.renderMarkdown) ? window.MDNotes.renderMarkdown(src) : "";
+        },
         onChange: function (doc) {
           if (cmBridge.syncing) { return; }
           if (cmBridge.onInput) { cmBridge.onInput(); }

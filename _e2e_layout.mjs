@@ -146,38 +146,153 @@ const run = async () => {
     check("[" + tag + "] CodeMirror 6 已启用（编辑区是 CM6 不是 textarea）",
       cmState.bundle && cmState.mounted && cmState.shadow, JSON.stringify({
         bundle: cmState.bundle, mounted: cmState.mounted, shadow: cmState.shadow }));
-    // 0.8.22：默认所见即所得单栏——预览隐藏、行号隐藏、Markdown 标记有装饰
+    // 0.8.26：默认所见即所得 = CM6 块级 Live Preview（Typora 式）。
+    // 注入含代码块/表格的内容，验证非光标块被渲染成真实排版。
+    const SAMPLE = "# 标题\n\n正文 **粗体**\n\n```sql\nSELECT 1;\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n末尾段落。";
+    await page.evaluate((c) => {
+      const ed = document.getElementById("editor"); ed.value = c; ed.dispatchEvent(new Event("input", { bubbles: true }));
+    }, SAMPLE);
+    await sleep(300);
     const lp = await page.evaluate(() => ({
-      live: !!document.querySelector("#cm-host")?.classList.contains("cm-live"),
       view: document.getElementById("panes")?.getAttribute("data-view"),
+      cmShown: getComputedStyle(document.getElementById("cm-host")).display !== "none",
+      wzGone: !document.getElementById("wysiwyg"),
       previewHidden: getComputedStyle(document.getElementById("preview")).display === "none",
-      guttersHidden: !document.querySelector(".cm-gutters") ||
-        getComputedStyle(document.querySelector(".cm-gutters")).display === "none",
-      hDeco: document.querySelectorAll("[class*=cm-lp-h]").length,
-      bullets: document.querySelectorAll(".cm-lp-bullet").length,
+      blocks: document.querySelectorAll("#cm-host .cm-lp-block").length,
+      table: document.querySelectorAll("#cm-host .cm-lp-block .md-table").length,
+      code: document.querySelectorAll("#cm-host .cm-lp-block pre.md-code").length,
     }));
-    check("[" + tag + "] 默认所见即所得：单栏、无预览、无行号",
-      lp.live && lp.view === "live" && lp.previewHidden && lp.guttersHidden, JSON.stringify(lp));
-    check("[" + tag + "] Live Preview 装饰生效（标题样式/列表圆点）",
-      lp.hDeco > 0 && lp.bullets > 0, JSON.stringify({ h: lp.hDeco, bullets: lp.bullets }));
-    if (cmState.mounted) {
-      await page.evaluate(() => {
-        const cm = document.querySelector("#cm-host .cm-content");
-        cm.focus();
-        const s = window.getSelection(); const r = document.createRange();
-        r.selectNodeContents(cm); r.collapse(false);
-        s.removeAllRanges(); s.addRange(r);
-      });
-      const before = cmState.before;
-      await page.keyboard.press("Enter");
-      await page.keyboard.type("换行测试");
-      await sleep(250);
-      const after = await page.evaluate(() => document.getElementById("editor").value);
-      check("[" + tag + "] 标题后回车换行：原文未丢、新行写入真源",
-        after.startsWith(before.replace(/\n+$/, "")) &&
-        after.includes("\n\n换行测试") && after.includes("支持的语法"),
-        "尾部=" + JSON.stringify(after.slice(-30)));
+    check("[" + tag + "] 默认所见即所得：CM6 单栏、预览隐藏、代码块/表格真渲染",
+      lp.view === "live" && lp.cmShown && lp.wzGone && lp.previewHidden &&
+      lp.table >= 1 && lp.code >= 1, JSON.stringify(lp));
+
+    /* 排版必须与双栏预览一致（0.8.27）：
+     * 之前 live 里标题被语法高亮染成橙色且字号被叠成 2.4em，圆点被 .cm-line 的 6px padding
+     * 甩到内容框左侧，看着就是「排版和预览不一样」。这里用几何量锁死：标题 24px、
+     * 圆点贴内容框左边、列表文字缩进 22px（=预览 ul 的 padding-left 1.6em）、无染色 span。 */
+    const ALIGN = "# 标题一\n\n- 甲\n- 乙\n\n1. 丙\n2. 丁\n\n段落。";
+    await page.evaluate((c) => {
+      const ed = document.getElementById("editor");
+      ed.value = c; ed.dispatchEvent(new Event("input", { bubbles: true }));
+      ed.setSelectionRange(c.length, c.length);
+      const cm = document.querySelector("#cm-host .cm-content"); if (cm) { cm.focus(); }
+    }, ALIGN);
+    await sleep(300);
+    const al = await page.evaluate(() => {
+      const content = document.querySelector("#cm-host .cm-content");
+      const box = content.getBoundingClientRect();
+      const lines = [...document.querySelectorAll("#cm-host .cm-line")];
+      const find = (kw) => lines.find((l) => l.textContent.includes(kw));
+      const textLeft = (line, kw) => {
+        if (!line) return null;
+        const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = w.nextNode())) {
+          if (!n.nodeValue.includes(kw)) continue;
+          const r = document.createRange(); r.selectNodeContents(n);
+          return Math.round(r.getBoundingClientRect().left);
+        }
+        return null;
+      };
+      const h1 = find("标题一"), ul = find("甲"), ol = find("丙");
+      const bullet = ul && ul.querySelector(".cm-lp-bullet");
+      const num = ol && ol.querySelector(".cm-lp-num");
+      const bad = [...document.querySelectorAll("#cm-host .cm-content span")]
+        .map((s) => getComputedStyle(s).color)
+        .filter((c) => c === "rgb(224, 96, 58)" || c === "rgb(76, 139, 245)");
+      return {
+        contentLeft: Math.round(box.left + parseFloat(getComputedStyle(content).paddingLeft)),
+        h1Fs: h1 ? getComputedStyle(h1).fontSize : null,
+        h1Left: h1 ? Math.round(h1.getBoundingClientRect().left) : null,
+        bulletLeft: bullet ? Math.round(bullet.getBoundingClientRect().left) : null,
+        ulTextLeft: textLeft(ul, "甲"),
+        numRight: num ? Math.round(num.getBoundingClientRect().right) : null,
+        olTextLeft: textLeft(ol, "丙"),
+        colored: bad.length,
+      };
+    });
+    check("[" + tag + "] 所见即所得排版与预览一致（标题 24px 无染色、圆点贴内容框、列表缩进 22px）",
+      al.h1Fs === "24px" && al.h1Left === al.contentLeft && al.bulletLeft === al.contentLeft &&
+      al.ulTextLeft - al.contentLeft === 22 && al.olTextLeft - al.contentLeft === 22 &&
+      al.numRight <= al.olTextLeft + 2 && al.colored === 0, JSON.stringify(al));
+
+    /* 编辑态按行生效（0.8.28）：点有序列表的某一项，只有那一行显示源码；
+     * 早先是「整块」判定，且 parseBlocks 把空行后的列表并成同一块 →
+     * 点上面的有序列表，下面的无序列表也一起变源码（用户实测反馈）。
+     * 顺带锁住编辑态序号字号（曾被 .cm-lp-tok 的 .7em 缩小，看着很突兀）。 */
+    const ALIGN2 = "# 标题\n\n- 甲\n- 乙\n\n1. 丙\n2. 丁\n\n- 戊\n- 己\n\n段落。";
+    await page.evaluate((c) => {
+      const ed = document.getElementById("editor");
+      ed.value = c; ed.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector("#cm-host .cm-content")?.focus();
+    }, ALIGN2);
+    await sleep(300);
+    const hit = await page.evaluate(() => {
+      const l = [...document.querySelectorAll("#cm-host .cm-line")].find((x) => x.textContent.includes("丁"));
+      if (!l) return null;
+      const r = l.getBoundingClientRect();
+      return { x: Math.round(r.left + 40), y: Math.round(r.top + r.height / 2) };
+    });
+    if (hit) {
+      await page.mouse.click(hit.x, hit.y);
+      await sleep(300);
     }
+    const per = await page.evaluate(() => {
+      const lines = [...document.querySelectorAll("#cm-host .cm-line")];
+      const active = lines.filter((l) => l.classList.contains("cm-activeLine"));
+      const raw = lines.filter((l) => /^\s*(\d+\.|[-*+])\s+\S/.test(l.textContent) &&
+        !l.querySelector(".cm-lp-bullet,.cm-lp-num"));
+      const tok = active[0] && active[0].querySelector(".cm-lp-tok");
+      return {
+        rawCount: raw.length,
+        bullets: document.querySelectorAll("#cm-host .cm-lp-bullet").length,
+        nums: document.querySelectorAll("#cm-host .cm-lp-num").length,
+        tokFs: tok ? getComputedStyle(tok).fontSize : null,
+        activeH: active[0] ? Math.round(active[0].getBoundingClientRect().height) : null,
+      };
+    });
+    check("[" + tag + "] 点有序列表只让该行变源码（下方无序列表仍渲染、序号不缩小）",
+      per.rawCount === 1 && per.bullets === 4 && per.nums === 1 &&
+      per.tokFs === "14px" && per.activeH !== null && per.activeH < 32, JSON.stringify(per));
+
+    // 复位成含表格/代码块的样本，供后面的点击用例
+    await page.evaluate((c) => {
+      const ed = document.getElementById("editor"); ed.value = c; ed.dispatchEvent(new Event("input", { bubbles: true }));
+    }, SAMPLE);
+    await sleep(300);
+
+    // 真实鼠标点击渲染出来的表格块 → 光标进入该块、表格显示源码（Typora 行为）
+    const tbl = await page.$("#cm-host .cm-lp-block .md-table");
+    if (tbl) {
+      await tbl.click();
+      await sleep(250);
+      const tc = await page.evaluate(() => ({
+        blocksNow: document.querySelectorAll("#cm-host .cm-lp-block").length,
+        activeText: (() => { const a = document.querySelector("#cm-host .cm-activeLine"); return a ? a.textContent.slice(0, 20) : ""; })(),
+        focusInCM: !!(document.activeElement && document.activeElement.classList.contains("cm-content")),
+      }));
+      check("[" + tag + "] 点击表格块转为源码编辑",
+        tc.focusInCM && tc.blocksNow < lp.blocks && /\|/.test(tc.activeText), JSON.stringify(tc));
+    } else {
+      check("[" + tag + "] 点击表格块转为源码编辑", false, "找不到渲染表格");
+    }
+
+    // 空笔记可编辑（新建笔记后直接敲字，不该点不动）
+    await page.evaluate(() => {
+      const ed = document.getElementById("editor"); ed.value = ""; ed.dispatchEvent(new Event("input", { bubbles: true }));
+      const cm = document.querySelector("#cm-host .cm-content"); if (cm) { cm.focus(); }
+    });
+    await sleep(150);
+    await page.keyboard.type("# 空笔记");
+    await sleep(200);
+    const emptyVal = await page.evaluate(() => document.getElementById("editor").value);
+    check("[" + tag + "] 空笔记可直接输入（新建后点得动）", emptyVal.includes("空笔记"), "val=" + JSON.stringify(emptyVal.slice(0, 16)));
+
+    // 恢复干净源码，避免影响后续用例
+    await page.evaluate((src) => {
+      const ed = document.getElementById("editor"); ed.value = src; ed.dispatchEvent(new Event("input", { bubbles: true }));
+    }, cmState.before);
+    await sleep(150);
 
     // 0.8.23：新增「双栏」视图——左侧 CM 源码 + 右侧实时预览，默认仍是所见即所得
     const hasSplitBtn = await page.evaluate(() => !!document.querySelector('#view-switch button[data-view="split"]'));
