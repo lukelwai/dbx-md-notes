@@ -640,6 +640,35 @@ function check(name, cond, extra) {
   check("ui/setPrefs：超范围宽度被钳制", !!clamped && clamped.prefs.aiWidth === 720,
     JSON.stringify(clamped && clamped.prefs));
 
+  /* ---------- 刷新目录：以磁盘为准双向对账（notes/resync） ----------
+   * 索引平时只增不删，所以「别的应用/实例往同一目录里加了文件」或「文件在外部被删」
+   * 之后，索引与磁盘就会对不上。这个动作是唯一的修复入口，必须真链路验证。 */
+  {
+    // a) 磁盘上多出一篇没登记的 .md → dry-run 只报数，apply 后进索引
+    fs.writeFileSync(path.join(STORAGE_DIR, "外部丢进来的.md"), "# 外部\n");
+    const dry = await S.resync({ prune: true, dryRun: true });
+    check("notes/resync dry-run：磁盘多出的文件算作新增、且不落库",
+      dry.ok && dry.added >= 1 && !(dry.data.nodes || []).some((n) => n.name === "外部丢进来的"),
+      JSON.stringify({ ok: dry.ok, added: dry.added, removed: dry.removed }));
+
+    const applied = await S.resync({ prune: true });
+    const added = (applied.data && applied.data.nodes || []).find((n) => n.name === "外部丢进来的");
+    check("notes/resync 补登：磁盘上的孤儿文件进入索引",
+      applied.ok && !!added, "added=" + (applied.added || 0));
+
+    // b) 文件在外部被删掉 → 修剪掉对应索引节点（这正是「430 篇幽灵索引」的成因）
+    if (added) {
+      fs.unlinkSync(path.join(STORAGE_DIR, String(added.file).replace(/\\/g, "/")));
+      const pruned = await S.resync({ prune: true });
+      check("notes/resync 修剪：磁盘上已不存在的节点被移除",
+        pruned.ok && pruned.removed >= 1 &&
+        !(pruned.data.nodes || []).some((n) => n.id === added.id),
+        JSON.stringify({ removed: pruned.removed, stillThere: (pruned.data.nodes || []).some((n) => n.id === added.id) }));
+    } else {
+      check("notes/resync 修剪：磁盘上已不存在的节点被移除", false, "上一步没补登成功，无法继续");
+    }
+  }
+
   modelSrv.close();
 
   console.log("\n===== 通过 " + pass.length + " 项 =====");

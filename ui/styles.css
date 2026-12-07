@@ -147,6 +147,10 @@ body.resizing .gutter::after { background: var(--accent); }
   gap: 6px;
   padding: 0 12px 10px;
 }
+/* 「刷新目录」占整行：它是低频但重要的维护动作，不跟新建按钮抢宽度 */
+.side-tools .side-wide { grid-column: 1 / -1; color: var(--fg-muted); }
+.side-tools .side-wide:hover { color: var(--fg); }
+.side-tools .side-wide[disabled] { opacity: .6; cursor: default; }
 
 .search-wrap {
   position: relative;

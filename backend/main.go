@@ -38,7 +38,7 @@ import (
 // 必须与 manifest.json 的 id / version 完全一致，否则宿主判定 Sidecar 身份不匹配并丢弃。
 const (
 	pluginID      = "com.lwai.mdnotes"
-	pluginVersion = "1.0.0" // 仅作兜底；运行时以包内 manifest.json 的版本为准（见 resolveMetadata）
+	pluginVersion = "1.1.0" // 仅作兜底；运行时以包内 manifest.json 的版本为准（见 resolveMetadata）
 )
 
 type plugin struct {
@@ -184,7 +184,23 @@ func (plugin *plugin) Handle(
 
 	case "notes/reconcile":
 		// 打开应用时：扫描存储目录、把「磁盘上有但索引里没有」的 .md 自动归位并登记。
+		// 只补登、不删索引（掉盘/同步盘暂不可用都可能误伤）。
 		return reconcileNotes()
+
+	case "notes/resync":
+		// 「刷新目录」按钮：以磁盘为准做双向对账。
+		//   prune=false（默认）只补登；prune=true 再剔除磁盘上已不存在的索引节点；
+		//   dry_run=true 只统计不落库，供前端先弹确认。
+		var rp struct {
+			Prune  bool `json:"prune"`
+			DryRun bool `json:"dry_run"`
+		}
+		if len(bytes.TrimSpace(params)) > 0 {
+			if e := json.Unmarshal(params, &rp); e != nil {
+				return nil, badParams("invalid params: %v", e)
+			}
+		}
+		return resyncNotes(rp.Prune, rp.DryRun)
 
 	case "notes/save":
 		var p struct {
@@ -858,7 +874,10 @@ func computeRelPath(n snapNode, byID map[string]snapNode) string {
 	if n.Type == "note" {
 		return filepath.Join(append(segs, name+".md")...)
 	}
-	return filepath.Join(segs...)
+	// 文件夹必须带上自己的名字：早先只拼祖先，导致「11/新建文件夹」的 File 被写成「11」
+	// —— 和父目录撞车，移动/清理时 os.Remove 会指到父目录（空了就被删），
+	// 也让我按路径推算时对不上。
+	return filepath.Join(append(segs, name)...)
 }
 
 // trashPath 给出「回收站」里的目标路径。
@@ -1098,7 +1117,10 @@ func saveNotes(raw json.RawMessage) (int64, *conflictInfo, error) {
 		} else if rel != old.File {
 			_ = os.MkdirAll(filepath.Join(root, rel), 0o755)
 			// os.Remove 只删空目录；若里面还留着被保留（未在快照里）的子节点就删不掉 —— 这正是我们要的。
-			_ = os.Remove(filepath.Join(root, old.File))
+			// old.File 为空（历史脏值/根）时绝不能 Remove：那等于对存储根目录动手。
+			if strings.TrimSpace(old.File) != "" {
+				_ = os.Remove(filepath.Join(root, old.File))
+			}
 			mn.File = rel
 		} else {
 			mn.File = old.File
@@ -1192,16 +1214,58 @@ func notesLoad() (any, *dbxpluginsdk.PluginError) {
 	}, nil
 }
 
-// reconcileNotes 在「打开应用」时调用：扫描存储目录里【真实存在、但还没登记进索引】的
-// .md / .markdown 文件，按它们所在的目录层级（位置）自动归入对应的文件夹、登记为笔记节点，
-// 再返回与 notes/load 一致的完整数据（额外附 added / addedNotes / addedFolders）。
+// folderRelMap 计算每个文件夹节点在磁盘上的相对路径。
+// 索引里由 UI 新建的文件夹**没有 File 字段**（只有 reconcile/syncMetaDir 建的才有），
+// 所以必须沿 parent 链把名字拼出来 —— 只看 n.File 会漏掉它们，
+// 既导致补登时重复建同名文件夹，也导致这些文件夹永远修剪不掉。
+func folderRelMap(nodes []MetaNode) map[string]string {
+	byID := map[string]MetaNode{}
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	children := map[string][]MetaNode{}
+	for _, n := range nodes {
+		if n.Type != "folder" {
+			continue
+		}
+		key := ""
+		if n.ParentID != nil {
+			if _, ok := byID[*n.ParentID]; ok {
+				key = *n.ParentID
+			}
+		}
+		children[key] = append(children[key], n)
+	}
+	out := map[string]string{}
+	var walk func(parent, prefix string, depth int)
+	walk = func(parent, prefix string, depth int) {
+		if depth > 64 {
+			return
+		}
+		for _, n := range children[parent] {
+			// 不从 n.File 取值：老数据里它的值是错的（见 computeRelPath 的注释），
+			// 按父子链推算才是唯一可信的来源。
+			rel := filepath.ToSlash(filepath.Join(prefix, n.Name))
+			out[n.ID] = rel
+			walk(n.ID, rel, depth+1)
+		}
+	}
+	walk("", "", 0)
+	return out
+}
+
+// resyncNotes 是「以磁盘为准」的索引对账，两个方向：
+//   - 补登：磁盘上有、索引里没有的 .md / 目录 → 按所在层级登记（reconcile 的老行为）；
+//   - 修剪（prune）：索引里有、磁盘上已不存在的节点 → 从索引剔除。
 //
-// 设计取舍：
-//   - 只【新增】，绝不删除：和 saveNotes 的「未知 ≠ 要删」哲学一致。磁盘上多出来的 .md 不会动，只是补登进索引。
-//   - 不碰正文：文件已在磁盘上，登记时只写 meta；笔记正文由后续 notes/load 的复用逻辑从磁盘读回。
-//   - 跳过内部目录：.mdnotes（索引/回收站/探针）与 assets（图片库）；隐藏文件/目录也跳过。
-//   - 幂等：已登记过的 File 不再重复加入；文件夹按 File 复用已有节点，未建过才新建。
-func reconcileNotes() (any, *dbxpluginsdk.PluginError) {
+// 为什么需要修剪：早先只增不删（防误删），于是「在资源管理器里删/移走文件」会留下
+// 读不到正文的空壳节点，每次打开都弹「N 篇读不到，已冻结」，统计与侧栏长期不干净。
+// 现在由用户显式点「刷新目录」触发双向对账；打开应用仍只做补登（不擅自删索引）。
+//
+// 安全线：存储目录本身不可访问（没插盘/路径错）时直接报错，绝不 prune ——
+// 否则一次掉盘就能把整库索引清空。
+// dryRun=true 只统计不落库，供前端先给用户确认。
+func resyncNotes(prune, dryRun bool) (any, *dbxpluginsdk.PluginError) {
 	// 目录还没配好（比如还没连上连接）：无法扫描，原样返回 load 数据，不报错、不登记。
 	if !dirConfigured() {
 		d, _ := notesLoad()
@@ -1209,11 +1273,17 @@ func reconcileNotes() (any, *dbxpluginsdk.PluginError) {
 			m["added"] = 0
 			m["addedNotes"] = []any{}
 			m["addedFolders"] = []any{}
+			m["removed"] = 0
+			m["removedNotes"] = []any{}
+			m["removedFolders"] = []any{}
 			m["skipped"] = true
 		}
 		return d, nil
 	}
 	root := notesDir()
+	if st, err := os.Stat(root); err != nil || !st.IsDir() {
+		return nil, failed(-32003, fmt.Errorf("存储目录不可访问：%s（%v）", root, err))
+	}
 
 	m := loadLiveMeta()
 	existingFiles := map[string]bool{}
@@ -1223,8 +1293,11 @@ func reconcileNotes() (any, *dbxpluginsdk.PluginError) {
 		taken[n.ID] = true
 		if n.Type == "note" {
 			existingFiles[n.File] = true
-		} else if n.Type == "folder" {
-			folderByRel[n.File] = n.ID
+		}
+	}
+	for id, rel := range folderRelMap(m.Nodes) {
+		if rel != "" {
+			folderByRel[rel] = id
 		}
 	}
 
@@ -1258,18 +1331,23 @@ func reconcileNotes() (any, *dbxpluginsdk.PluginError) {
 		return id
 	}
 
+	// 先扫一遍磁盘：既用于补登，也用于判定哪些索引项已经失效。
+	diskFiles := map[string]bool{}
+	diskDirs := map[string]bool{"": true}
+	var fileRels []string
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // 不可读的项跳过，不影响其余
 		}
 		if d.IsDir() {
+			if path == root {
+				return nil
+			}
 			// 跳过索引/回收站/探针目录与图片库，以及一切隐藏目录
-			if d.Name() == ".mdnotes" || d.Name() == "assets" {
+			if d.Name() == ".mdnotes" || d.Name() == "assets" || strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
-			if strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
-			}
+			diskDirs[toRel(root, path)] = true
 			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".") {
@@ -1279,8 +1357,15 @@ func reconcileNotes() (any, *dbxpluginsdk.PluginError) {
 			return nil
 		}
 		rel := toRel(root, path)
+		diskFiles[rel] = true
+		fileRels = append(fileRels, rel)
+		return nil
+	})
+
+	// ---- 方向一：磁盘有、索引没有 → 补登 ----
+	for _, rel := range fileRels {
 		if existingFiles[rel] {
-			return nil // 已登记，跳过
+			continue // 已登记，跳过
 		}
 		var parentID *string
 		if dir := filepath.Dir(rel); dir != "." && dir != "" {
@@ -1293,29 +1378,92 @@ func reconcileNotes() (any, *dbxpluginsdk.PluginError) {
 			id = genNodeID("nt")
 		}
 		taken[id] = true
-		stem := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		stem := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
 		name := sanitizeName(stem)
 		if name == "" {
 			name = "untitled"
 		}
 		ts := ""
-		if info, ie := d.Info(); ie == nil {
+		if info, ie := os.Stat(abs); ie == nil {
 			ts = info.ModTime().Format(time.RFC3339)
 		}
 		m.Nodes = append(m.Nodes, MetaNode{ID: id, Type: "note", Name: name, ParentID: parentID, CreatedAt: ts, UpdatedAt: ts, File: rel})
 		existingFiles[rel] = true
 		addedNotes = append(addedNotes, map[string]any{"id": id, "name": name, "file": rel, "parentId": parentID})
-		return nil
-	})
-
-	if len(addedNotes) > 0 {
-		if err := saveMeta(m); err != nil {
-			return nil, failed(-32002, fmt.Errorf("reconcile 写回索引失败: %w", err))
-		}
-		sidecarTrace(fmt.Sprintf("notes/reconcile 新增笔记=%d 文件夹=%d dir=%s", len(addedNotes), len(addedFolders), root))
 	}
 
-	// 复用 notes/load 的完整数据（含正文），并附上本次新增信息
+	// ---- 方向二：索引有、磁盘没有 → 修剪 ----
+	var removedNotes, removedFolders []map[string]any
+	if prune {
+		remove := map[string]bool{}
+		for _, n := range m.Nodes {
+			if n.Type != "note" {
+				continue
+			}
+			if isInternalNoteRel(n.File) || !diskFiles[n.File] {
+				remove[n.ID] = true
+				removedNotes = append(removedNotes, map[string]any{"id": n.ID, "name": n.Name, "file": n.File})
+			}
+		}
+		// 文件夹：磁盘上已不存在、且没有保留下来的子节点 → 一并剔除。
+		// 迭代到稳定，才能处理「叶子目录先删、父目录随后变空」的多级情况。
+		folderRel := folderRelMap(m.Nodes)
+		for {
+			progress := false
+			hasChild := map[string]bool{}
+			for _, n := range m.Nodes {
+				if remove[n.ID] || n.ParentID == nil {
+					continue
+				}
+				hasChild[*n.ParentID] = true
+			}
+			for _, n := range m.Nodes {
+				if n.Type != "folder" || remove[n.ID] {
+					continue
+				}
+				rel := folderRel[n.ID]
+				if rel == "" || diskDirs[rel] || hasChild[n.ID] {
+					continue
+				}
+				remove[n.ID] = true
+				removedFolders = append(removedFolders, map[string]any{"id": n.ID, "name": n.Name, "file": rel})
+				progress = true
+			}
+			if !progress {
+				break
+			}
+		}
+		if len(remove) > 0 {
+			kept := make([]MetaNode, 0, len(m.Nodes)-len(remove))
+			for _, n := range m.Nodes {
+				if !remove[n.ID] {
+					kept = append(kept, n)
+				}
+			}
+			m.Nodes = kept
+			// 别留下指向已删节点的悬空状态：当前选中与展开状态都要清掉
+			if m.ActiveID != "" && remove[m.ActiveID] {
+				m.ActiveID = ""
+			}
+			if m.Expanded != nil {
+				for id := range remove {
+					delete(m.Expanded, id)
+				}
+			}
+		}
+	}
+
+	removedCount := len(removedNotes) + len(removedFolders)
+	if (len(addedNotes) > 0 || removedCount > 0) && !dryRun {
+		if err := saveMeta(m); err != nil {
+			return nil, failed(-32002, fmt.Errorf("resync 写回索引失败: %w", err))
+		}
+		sidecarTrace(fmt.Sprintf("notes/resync dir=%s 新增笔记=%d 文件夹=%d 移除笔记=%d 文件夹=%d",
+			root, len(addedNotes), len(addedFolders), len(removedNotes), len(removedFolders)))
+	}
+
+	// 复用 notes/load 的完整数据（含正文），并附上本次对账信息
 	data, perr := notesLoad()
 	if perr != nil {
 		return nil, perr
@@ -1324,8 +1472,19 @@ func reconcileNotes() (any, *dbxpluginsdk.PluginError) {
 		m2["added"] = len(addedNotes)
 		m2["addedNotes"] = addedNotes
 		m2["addedFolders"] = addedFolders
+		m2["removed"] = removedCount
+		m2["removedNotes"] = removedNotes
+		m2["removedFolders"] = removedFolders
+		m2["dryRun"] = dryRun
 	}
 	return data, nil
+}
+
+// reconcileNotes 在「打开应用」时调用：只做补登，不删索引。
+// 「打开就删索引」风险太高（掉盘、同步盘暂不可用都会误伤），删除必须由用户
+// 显式点「刷新目录」触发（notes/resync + prune）。
+func reconcileNotes() (any, *dbxpluginsdk.PluginError) {
+	return resyncNotes(false, false)
 }
 
 // ---------------- 导出 / 备份 ----------------

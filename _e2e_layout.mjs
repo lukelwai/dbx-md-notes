@@ -162,6 +162,21 @@ const run = async () => {
       table: document.querySelectorAll("#cm-host .cm-lp-block .md-table").length,
       code: document.querySelectorAll("#cm-host .cm-lp-block pre.md-code").length,
     }));
+    // 「刷新目录」按钮：左上角必须有、且在视口里（这是索引与磁盘对不上时的唯一修复入口）
+    const refreshBtn = await page.evaluate(() => {
+      const b = document.getElementById("btn-refresh");
+      if (!b) { return null; }
+      const r = b.getBoundingClientRect();
+      const st = getComputedStyle(b);
+      return { text: b.textContent.trim(), top: Math.round(r.top), left: Math.round(r.left),
+        w: Math.round(r.width), h: Math.round(r.height),
+        shown: st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0 };
+    });
+    check("[" + tag + "] 左上角有「刷新目录」按钮且可见",
+      !!refreshBtn && refreshBtn.shown && /刷新/.test(refreshBtn.text) &&
+      refreshBtn.top < 160 && refreshBtn.left < 300,
+      JSON.stringify(refreshBtn));
+
     check("[" + tag + "] 默认所见即所得：CM6 单栏、预览隐藏、代码块/表格真渲染",
       lp.view === "live" && lp.cmShown && lp.wzGone && lp.previewHidden &&
       lp.table >= 1 && lp.code >= 1, JSON.stringify(lp));

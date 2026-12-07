@@ -58,7 +58,7 @@
 
   /* ============ 诊断日志（页面置顶诊断条 + 状态弹窗共用，实时刷新） ============ */
 
-  var UI_VERSION = "1.0.0";   // 打包脚本会校验它与 manifest.version 一致
+  var UI_VERSION = "1.1.0";   // 打包脚本会校验它与 manifest.version 一致
   var T0 = (window.performance && window.performance.now) ? window.performance.now() : Date.now();
   /** 自模块加载起的毫秒数（给每条日志打上相对时间，能看出卡在哪一步） */
   function since() {
@@ -490,6 +490,50 @@
     });
   }
 
+  /* ====================== 刷新目录（以磁盘为准的双向对账） ======================
+   * 用户点「刷新目录」时调用。与 reconcileLoad 的区别：
+   *   reconcileLoad 只在打开应用时补登（只增不删，防误删）；
+   *   resync(prune) 是双向的 —— 补登磁盘上多出来的 .md，同时把「索引里有、
+   *   磁盘上已不存在」的节点剔除（磁盘被别的应用/实例改过、或文件被外部删掉后，
+   *   索引不会自己干净，只能靠这个动作）。
+   * dryRun=true 只统计不落库，供前端先弹确认框。
+   * 侧车对「存储目录本身不可访问」会直接报错、拒绝修剪，前端据此提示。 */
+  function resync(opts) {
+    opts = opts || {};
+    if (!current) { current = memoryBackend(); }
+    if (current.name !== "sidecar") {
+      return Promise.resolve({ ok: false, error: "当前后端不支持刷新目录（非侧车模式）" });
+    }
+    var params = { prune: opts.prune === true, dry_run: opts.dryRun === true };
+    return settle(rpc("notes/resync", params, RPC_TIMEOUT)).then(function (r) {
+      if (!r.ok) {
+        note("notes/resync", false, errText(r.error));
+        return { ok: false, error: errText(r.error) };
+      }
+      var pl = r.value || {};
+      setStatus({
+        storagePath: nonEmptyStr(pl.path) || status.storagePath,
+        storageDir: nonEmptyStr(pl.dir) || status.storageDir,
+        dirConfigured: pl.configured === true
+      });
+      readRev(pl);
+      conflictLatch = false;
+      var data = (pl.data && typeof pl.data === "object") ? pl.data : null;
+      return {
+        ok: true,
+        data: data,
+        pending: pl.pending || null,
+        firstRun: !(data && data.nodes),
+        added: (pl.addedNotes && pl.addedNotes.length) || 0,
+        removed: pl.removed || 0,
+        addedNotes: pl.addedNotes || [],
+        addedFolders: pl.addedFolders || [],
+        removedNotes: pl.removedNotes || [],
+        removedFolders: pl.removedFolders || []
+      };
+    });
+  }
+
   /* ============================ 初始化 ============================ */
 
   function failHard(reason) {
@@ -798,6 +842,9 @@
 
     /** 初始化，返回 { data, pending, firstRun, connectionId, storageDir, path, backupOnly } */
     init: init,
+
+    /** 刷新目录：以磁盘为准双向对账索引（prune=true 才修剪磁盘上已不存在的节点） */
+    resync: resync,
 
     /** 上下文变化时重新绑定（不重建 iframe 的宿主会推 context，一般不需要手动调） */
     rebind: function () {

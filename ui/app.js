@@ -336,6 +336,110 @@
     });
   }
 
+  /* ---------------- 刷新目录（以磁盘为准的双向对账） ----------------
+   * 索引平时只增不删（防误删），所以「在资源管理器里删/移走文件」「同一目录被别的
+   * 应用或另一个实例改过」都会让索引和磁盘对不上：要么看不到新文件，要么挂着一堆
+   * 读不到正文的空壳。这个按钮让用户显式触发一次双向同步：先 dry-run 报数字，
+   * 确认后才真正落库 —— 只改索引，不动磁盘上的任何文件。 */
+  var resyncing = false;
+
+  /** 从 load 结果里数「磁盘上真实存在」的笔记（contentMissing 的不算） */
+  function diskNoteCount(data) {
+    var nodes = (data && data.nodes) || [];
+    var n = 0;
+    nodes.forEach(function (x) { if (x && x.type === "note" && !x.contentMissing) { n++; } });
+    return n;
+  }
+
+  function refreshDirectory() {
+    if (resyncing) { return; }
+    if (state.conflict) { toast("存在未处理的写入冲突，请先「重新载入」再刷新", "warn"); return; }
+    resyncing = true;
+    var btn = $("btn-refresh");
+    if (btn) { btn.disabled = true; }
+    toast("正在核对磁盘与索引…");
+
+    // 先把当前编辑落盘：writeNow 会取消挂起的防抖写，避免刷新后又把旧快照写回去
+    var flush = (state.loaded && !state.conflict) ? S.save(snapshot(), false) : Promise.resolve(true);
+    flush.catch(function () { /* 写失败不挡刷新：resync 会以磁盘为准重新载入 */ })
+      .then(function () { return S.resync({ prune: true, dryRun: true }); })
+      .then(function (r) {
+        if (!r || !r.ok) {
+          toast("刷新失败：" + ((r && r.error) || "未知错误"), "warn");
+          return;
+        }
+        if (!r.added && !r.removed) {
+          if (applyLoaded(r)) { render(); }
+          toast("索引与磁盘一致（磁盘上 " + diskNoteCount(r.data) + " 篇笔记）");
+          S.log("刷新目录", true, "无变化");
+          return;
+        }
+        confirmResync(r);
+      })
+      .catch(function (e) {
+        toast("刷新失败：" + ((e && e.message) || e), "warn");
+      })
+      .then(function () {
+        resyncing = false;
+        if (btn) { btn.disabled = false; }
+      });
+  }
+
+  function confirmResync(preview) {
+    openModal(function (card) {
+      var h = document.createElement("h3");
+      h.textContent = "刷新目录";
+      card.appendChild(h);
+      var p = document.createElement("p");
+      p.textContent = "以磁盘上的实际文件为准，重新对账索引：";
+      card.appendChild(p);
+      var ul = document.createElement("ul");
+      ul.className = "resync-list";
+      if (preview.added) {
+        var li1 = document.createElement("li");
+        li1.textContent = "补登 " + preview.added + " 篇磁盘上已有、但索引里没有的笔记";
+        ul.appendChild(li1);
+      }
+      if (preview.removed) {
+        var li2 = document.createElement("li");
+        li2.textContent = "移除 " + preview.removed + " 条索引记录（对应文件在磁盘上已不存在）";
+        ul.appendChild(li2);
+      }
+      card.appendChild(ul);
+      var sample = (preview.removedNotes || []).slice(0, 3).map(function (x) { return x.name || x.file; });
+      if (sample.length) {
+        var p2 = document.createElement("p");
+        p2.className = "modal-hint";
+        p2.textContent = "将被移除的示例：" + sample.join("、") + (preview.removed > sample.length ? " 等" : "");
+        card.appendChild(p2);
+      }
+      var p3 = document.createElement("p");
+      p3.className = "modal-hint";
+      p3.textContent = "只调整索引，不会删除磁盘上的任何文件。";
+      card.appendChild(p3);
+      modalButtons(card, [
+        { text: "取消", onClick: function () { closeModal(); } },
+        { text: "开始同步", primary: true, onClick: function () { closeModal(); runResync(); } }
+      ]);
+    });
+  }
+
+  function runResync() {
+    toast("正在同步…");
+    S.resync({ prune: true }).then(function (r) {
+      if (!r || !r.ok) {
+        toast("刷新失败：" + ((r && r.error) || "未知错误"), "warn");
+        return;
+      }
+      if (applyLoaded(r)) { render(); }
+      renderStatus();
+      toast("已刷新：补登 " + r.added + " 篇，移除 " + r.removed + " 条索引记录");
+      S.log("刷新目录", true, "新增=" + r.added + "，移除=" + r.removed);
+    }).catch(function (e) {
+      toast("刷新失败：" + ((e && e.message) || e), "warn");
+    });
+  }
+
   function promptModal(title, label, value, okText) {
     return new Promise(function (resolve) {
       var input;
@@ -3117,6 +3221,7 @@
   function bindEvents() {
     click("btn-new-note", function () { createNote("未命名笔记", targetFolderId(), ""); });
     click("btn-new-folder", function () { newFolderFlow(targetFolderId()); });
+    click("btn-refresh", refreshDirectory);
     click("btn-empty-new", function () { createNote("未命名笔记", targetFolderId(), ""); });
 
     click("btn-rename", function () { var n = selectedNode(); if (n) { renameNode(n); } });
