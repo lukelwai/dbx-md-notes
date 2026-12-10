@@ -3359,7 +3359,12 @@
     var btns = vs ? vs.querySelectorAll("button") : [];
     for (var i = 0; i < btns.length; i++) {
       (function (b) {
-        b.onclick = function () { setView(b.getAttribute("data-view")); };
+        b.onclick = function () {
+          setView(b.getAttribute("data-view"));
+          // CM6 的 .cm-cursor 只在 .cm-focused 时 display:block；点视图按钮会把焦点
+          // 从编辑器抢走，双栏/源码下光标就看不见了。切回来后立刻把焦点还给编辑器。
+          try { $("editor").focus(); } catch (e) { /* 空笔记/降级时忽略 */ }
+        };
       })(btns[i]);
     }
 

@@ -323,6 +323,29 @@ const run = async () => {
     check("[" + tag + "] 双栏视图：左源码 + 右预览生效",
       split.view === "split" && split.previewShown && split.sourceMode &&
       split.cols.split(" ").length === 2, JSON.stringify(split));
+    // 1.1.1：暗夜主题下切到源码，光标必须可见——CM6 默认黑光标在深背景上等于消失。
+    // 同时验证切换视图后焦点被还给编辑器（.cm-focused），否则 .cm-cursor 根本不 display。
+    const themeBefore = await page.evaluate(() => document.documentElement.getAttribute("data-theme"));
+    if (themeBefore !== "dark") await page.evaluate(() => document.querySelector("#btn-theme")?.click());
+    await page.evaluate(() => document.querySelector('#view-switch button[data-view="source"]')?.click());
+    await sleep(180);
+    const darkCursor = await page.evaluate(() => {
+      const host = document.getElementById("cm-host");
+      const cursor = host && host.querySelector(".cm-cursor");
+      return {
+        theme: document.documentElement.getAttribute("data-theme"),
+        focused: !!(host && host.querySelector(".cm-editor")?.classList.contains("cm-focused")),
+        border: cursor ? getComputedStyle(cursor).borderLeftColor : null,
+        fg: getComputedStyle(document.documentElement).getPropertyValue("--fg").trim(),
+      };
+    });
+    check("[" + tag + "] 暗夜+源码：光标跟随主题色（非黑）",
+      darkCursor.theme === "dark" && darkCursor.border && darkCursor.border !== "rgb(0, 0, 0)",
+      JSON.stringify(darkCursor));
+    check("[" + tag + "] 切换视图后焦点回到编辑器",
+      darkCursor.focused === true, JSON.stringify(darkCursor));
+
+    if (themeBefore !== "dark") await page.evaluate(() => document.querySelector("#btn-theme")?.click());
     await page.evaluate(() => document.querySelector('#view-switch button[data-view="live"]')?.click());
     await sleep(150);
 

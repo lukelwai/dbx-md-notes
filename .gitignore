@@ -36,3 +36,4 @@ backend/*.bak
 backend/vendor/
 # CodeMirror 6 构建源与依赖（bundle 产物 ui/codemirror.bundle.js 要入库）
 _cmbuild/
+/.openidea/

@@ -447,7 +447,17 @@ button.danger:hover { background: var(--danger-soft); }
  * 并让 .cm-lp-li 的缩进失效（特异性不足）。这里统一清零，缩进改由行装饰负责。 */
 .cm-host.cm-live .cm-line { padding: 0; }
 .cm-host.cm-live .cm-activeLine { background: transparent; }  /* 不画整行高亮，避免像编辑器 */
-.cm-host.cm-live .cm-cursor { border-left-color: var(--fg, #333); }
+
+/* 光标 / 选区跟随插件主题：CM6 默认 .cm-cursor 是黑色，暗色版只在 .cm-editor.dark
+ * 下才切成 #ddd。插件暗夜主题靠 html[data-theme=dark] 切换，CM6 感知不到 ——
+ * 双栏/源码模式（无 .cm-live 覆盖）下就是黑底黑光标，用户以为光标消失了。
+ * 三种视图统一用 --fg 上色；选区用主题强调色，避免暗夜下浅灰块刺眼。 */
+.cm-host .cm-cursor,
+.cm-host .cm-dropCursor { border-left-color: var(--fg, #333) !important; }
+.cm-host .cm-selectionBackground,
+.cm-host.cm-focused .cm-scroller .cm-selectionLayer .cm-selectionBackground {
+  background: var(--accent-soft, rgba(47, 111, 235, .22)) !important;
+}
 
 /* 空行：源码里的空行在 CM6 里是整行高（22px），预览里只是 margin（~9px）。
  * 压矮它，块间距就与预览一致；额外的 padding 间距一律不加（会重复叠加）。 */

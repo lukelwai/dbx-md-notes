@@ -15,5 +15,5 @@
   "source": "https://github.com/lukelwai/dbx-md-notes",
   "homepage": "https://github.com/lukelwai/dbx-md-notes",
   "license": "Apache-2.0",
-  "releaseNotes": "新增「刷新目录」支持修复插件识别导致的错误索引文件，修复索引文件夹路径漏拼自身名问题。"
+  "releaseNotes": "修复暗黑主题下双栏、源码模式看不到光标问题。"
 }
